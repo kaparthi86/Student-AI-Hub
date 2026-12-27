@@ -1928,8 +1928,18 @@ function prepareImageForLearnChat(file) {
   });
 }
 
+function gatewayChatErrorMessage(status) {
+  if (status === 502 || status === 503 || status === 504) {
+    return "The coach could not be reached. Wait a moment and try again.";
+  }
+  return `Request failed (${status})`;
+}
+
 function formatChatErrorForUi(err) {
   const msg = err && err.message ? String(err.message) : "Request failed";
+  if (/^Request failed \((502|503|504)\)$/.test(msg)) {
+    return gatewayChatErrorMessage(Number(msg.replace(/\D/g, "")));
+  }
   if (/did not match the expected pattern/i.test(msg)) {
     return (
       `${msg}\n\n` +
@@ -4822,10 +4832,10 @@ async function sendChatMessage(mode, message, history, threadEl, statusEl, sendB
     if (!response.ok) {
       streamUi.remove();
       if (ct.includes("application/json")) {
-        const data = await response.json();
-        throw new Error(data.error || "Request failed");
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || gatewayChatErrorMessage(response.status));
       }
-      throw new Error(`Request failed (${response.status})`);
+      throw new Error(gatewayChatErrorMessage(response.status));
     }
 
     if (!response.body || !ct.includes("text/event-stream")) {

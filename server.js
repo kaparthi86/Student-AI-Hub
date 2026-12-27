@@ -397,6 +397,72 @@ async function fetchGoTrueUser(accessToken) {
   }
 }
 
+function timeoutMsFromEnv(name, fallback) {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw >= 1000 ? raw : fallback;
+}
+
+function promiseWithTimeout(promise, ms, message) {
+  let timer;
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+    guarded.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function modelTimeoutError() {
+  const timeoutErr = new Error("The coach took too long to respond. Try again.");
+  timeoutErr.statusCode = 504;
+  return timeoutErr;
+}
+
+function isAbortError(err) {
+  return Boolean(err && (err.name === "AbortError" || err.code === "ABORT_ERR"));
+}
+
+async function fetchModelApi(url, init, timeoutMs, { holdUntilBody = false } = {}) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  const clear = () => clearTimeout(timer);
+  const rethrow = (err) => {
+    if (isAbortError(err)) throw modelTimeoutError();
+    throw err;
+  };
+  try {
+    const response = await fetch(url, { ...init, signal: ac.signal });
+    if (!holdUntilBody) {
+      clear();
+      return response;
+    }
+    const wrapBodyRead = (read) => async (...args) => {
+      try {
+        return await read.apply(response, args);
+      } catch (err) {
+        rethrow(err);
+      } finally {
+        clear();
+      }
+    };
+    response.text = wrapBodyRead(response.text.bind(response));
+    response.json = wrapBodyRead(response.json.bind(response));
+    return response;
+  } catch (err) {
+    clear();
+    rethrow(err);
+  }
+}
+
 function requireSession(req, res, next) {
   if (!mustVerifySession()) return next();
   const client = getSupabaseAuthClient();
@@ -422,7 +488,11 @@ function requireSession(req, res, next) {
 
     try {
       if (typeof client.auth.getClaims === "function") {
-        const { data: claimData, error: claimErr } = await client.auth.getClaims(jwt);
+        const { data: claimData, error: claimErr } = await promiseWithTimeout(
+          client.auth.getClaims(jwt),
+          timeoutMsFromEnv("AUTH_FALLBACK_TIMEOUT_MS", 12_000),
+          "Sign-in check timed out"
+        );
         if (!claimErr && claimData?.claims?.sub) {
           const c = claimData.claims;
           req.user = {
@@ -446,7 +516,11 @@ function requireSession(req, res, next) {
     }
 
     try {
-      const { data: { user }, error } = await client.auth.getUser(jwt);
+      const { data: { user }, error } = await promiseWithTimeout(
+        client.auth.getUser(jwt),
+        timeoutMsFromEnv("AUTH_FALLBACK_TIMEOUT_MS", 12_000),
+        "Sign-in check timed out"
+      );
       if (error || !user) {
         if (logAuth) {
           // eslint-disable-next-line no-console
@@ -457,9 +531,17 @@ function requireSession(req, res, next) {
       req.user = user;
       return next();
     } catch (err) {
-      return next(err);
+      if (res.headersSent) return;
+      const timedOut = /timed out/i.test(String(err && err.message));
+      return res.status(timedOut ? 503 : 401).json({
+        error: timedOut ? "Sign-in check timed out. Try again." : "Session expired. Sign in again.",
+      });
     }
-  })();
+  })().catch(() => {
+    if (!res.headersSent) {
+      res.status(503).json({ error: "Could not verify your session. Try again." });
+    }
+  });
 }
 
 if (!fs.existsSync(indexHtmlPath)) {
@@ -941,14 +1023,19 @@ async function callChatCompletion(messages, options = {}) {
     model: modelKey,
   });
 
-  const response = await fetch(chatEndpoint.href, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${HF_API_TOKEN}`,
-      "Content-Type": "application/json",
+  const response = await fetchModelApi(
+    chatEndpoint.href,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${HF_API_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
+    timeoutMsFromEnv("MODEL_JSON_TIMEOUT_MS", 80_000),
+    { holdUntilBody: true }
+  );
 
   if (!response.ok) {
     const errText = await response.text();
@@ -1995,22 +2082,26 @@ app.post("/api/chat", requireSession, async (req, res) => {
         }
       }
 
-      const hfRes = await fetch(chatEndpoint.href, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${HF_API_TOKEN}`,
-          "Content-Type": "application/json",
+      const hfRes = await fetchModelApi(
+        chatEndpoint.href,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${HF_API_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(
+            buildChatCompletionPayload(messages, {
+              stream: true,
+              temperature: 0.55,
+              max_tokens: maxOutTokens,
+              promptCacheKey,
+              model: modelForRequest,
+            })
+          ),
         },
-        body: JSON.stringify(
-          buildChatCompletionPayload(messages, {
-            stream: true,
-            temperature: 0.55,
-            max_tokens: maxOutTokens,
-            promptCacheKey,
-            model: modelForRequest,
-          })
-        ),
-      });
+        timeoutMsFromEnv("MODEL_STREAM_HEADER_TIMEOUT_MS", 70_000)
+      );
 
       if (!hfRes.ok) {
         const errText = await hfRes.text();
@@ -2054,7 +2145,12 @@ app.post("/api/chat", requireSession, async (req, res) => {
     });
     return res.json({ output, sources: liveWebRequested ? webSources : undefined, liveWeb: liveWebRequested || undefined });
   } catch (error) {
-    return res.status(500).json({ error: error.message || "Unexpected error" });
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const status = error && error.statusCode === 504 ? 504 : 500;
+    return res.status(status).json({ error: error.message || "Unexpected error" });
   }
 });
 
