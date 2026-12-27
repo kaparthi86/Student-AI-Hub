@@ -40,7 +40,7 @@ assert(/id="chatSearchInput"/.test(indexHtml), "composer is on Ask");
 assert(/data-tab="planner"/.test(indexHtml), "planner screen stays reachable");
 assert(/data-tab="flashcards"/.test(indexHtml), "flashcards screen stays reachable");
 assert(!/id="askToolActions"/.test(indexHtml), "tool row is not shown after an Ask reply");
-assert(/app\.js\?v=chat-502-1/.test(indexHtml), "Ask script URL changes so the old login bundle is not reused");
+assert(/app\.js\?v=ask-reply-1/.test(indexHtml), "Ask script URL changes so the old login bundle is not reused");
 assert(!/else showLanding\(/.test(appJs), "logged-out visitors open sign-in, not a welcome page");
 assert(/scope === "learn" \|\| scope === "ask" \|\| scope === "chat"\) return \[\]/.test(appJs), "Ask composer does not grow a second practice chip");
 assert(!/textContent = t\("practice_this_topic"\)/.test(appJs), "Practice this topic is not mounted on a reply");

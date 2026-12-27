@@ -176,8 +176,19 @@ function writeSseHeaders(res) {
   if (res.headersSent) return;
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
   res.setHeader("X-Accel-Buffering", "no");
   if (typeof res.flushHeaders === "function") res.flushHeaders();
+}
+
+function writeSseErrorAndEnd(res, message) {
+  const error = String(message || "Unexpected error");
+  if (!res.headersSent) {
+    return res.status(502).json({ error });
+  }
+  writeSseData(res, { error });
+  res.write("data: [DONE]\n\n");
+  if (!res.writableEnded) res.end();
 }
 
 function writeSseData(res, payload) {
@@ -2082,6 +2093,12 @@ app.post("/api/chat", requireSession, async (req, res) => {
         }
       }
 
+      writeSseHeaders(res);
+      res.write(": connected\n\n");
+      if (liveWebRequested) {
+        writeSseData(res, { studentAiMeta: { sources: webSources, liveWeb: true } });
+      }
+
       const hfRes = await fetchModelApi(
         chatEndpoint.href,
         {
@@ -2107,18 +2124,16 @@ app.post("/api/chat", requireSession, async (req, res) => {
         const errText = await hfRes.text();
         const explained =
           explainRouterModelError(hfRes.status, errText) || explainProviderPatternError(errText);
-        return res.status(502).json({
-          error: explained || `Model API failed: ${hfRes.status} ${errText.slice(0, 800)}`,
-        });
+        writeSseErrorAndEnd(
+          res,
+          explained || `Model API failed: ${hfRes.status} ${errText.slice(0, 800)}`
+        );
+        return;
       }
 
       if (!hfRes.body) {
-        return res.status(502).json({ error: "Model API returned an empty response body." });
-      }
-
-      writeSseHeaders(res);
-      if (liveWebRequested) {
-        writeSseData(res, { studentAiMeta: { sources: webSources, liveWeb: true } });
+        writeSseErrorAndEnd(res, "Model API returned an empty response body.");
+        return;
       }
 
       if (pipeProviderSseWithArchive(res, hfRes.body, streamCacheHash, { skipArchive: skipResponseCache })) {
@@ -2146,7 +2161,7 @@ app.post("/api/chat", requireSession, async (req, res) => {
     return res.json({ output, sources: liveWebRequested ? webSources : undefined, liveWeb: liveWebRequested || undefined });
   } catch (error) {
     if (res.headersSent) {
-      if (!res.writableEnded) res.end();
+      writeSseErrorAndEnd(res, error.message || "Unexpected error");
       return;
     }
     const status = error && error.statusCode === 504 ? 504 : 500;
@@ -3089,7 +3104,7 @@ if (isProdBoot && (!SUPABASE_URL || !SUPABASE_ANON_KEY)) {
   process.exit(1);
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, "0.0.0.0", () => {
   const isProd = process.env.NODE_ENV === "production";
   // eslint-disable-next-line no-console
   console.log(`My Student Coach listening on port ${PORT}`);
@@ -3111,3 +3126,5 @@ app.listen(PORT, () => {
         : "Hugging Face token missing ? add HF_API_TOKEN to .env next to server.js for real AI."
   );
 });
+server.keepAliveTimeout = 120_000;
+server.headersTimeout = 125_000;

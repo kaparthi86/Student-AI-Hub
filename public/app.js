@@ -4608,6 +4608,9 @@ async function consumeChatSseStream(response, onDelta) {
   let full = "";
   let sources = [];
   const handlePayload = (json) => {
+    if (json && typeof json.error === "string" && json.error.trim()) {
+      throw new Error(json.error.trim());
+    }
     if (json && json.studentAiMeta && Array.isArray(json.studentAiMeta.sources)) {
       sources = normalizeSources(json.studentAiMeta.sources);
       return;
@@ -4750,7 +4753,7 @@ async function sendChatMessage(mode, message, history, threadEl, statusEl, sendB
   streamUi.bubble.dataset.studyMode = normalizeStudyMode(studyMode);
   /** Stream as clean plain text (no raw **), then finalize to HTML. Avoids half-bold asterisk flicker. */
   const safariStream = isSafariWebKit();
-  const STREAM_MD_MIN_MS = safariStream ? 180 : 70;
+  const STREAM_MD_MIN_MS = safariStream ? 70 : 32;
   const streamPlainWhileTyping = true;
   let rafId = 0;
   let throttleTimer = 0;
@@ -4820,12 +4823,23 @@ async function sendChatMessage(mode, message, history, threadEl, statusEl, sendB
       stopBtn.hidden = false;
       stopBtn.disabled = false;
     }
-    const response = await fetchAuthed("/api/chat", {
+    const chatInit = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(chatBody),
       signal: activeChatAbort.signal,
-    });
+    };
+    let response = await fetchAuthed("/api/chat", chatInit);
+    if (!response.ok && !activeChatAbort.signal.aborted) {
+      const retryCt = (response.headers.get("content-type") || "").toLowerCase();
+      const gateway = response.status === 502 || response.status === 503 || response.status === 504;
+      if (gateway && !retryCt.includes("application/json")) {
+        await new Promise((r) => setTimeout(r, 280));
+        if (!activeChatAbort.signal.aborted) {
+          response = await fetchAuthed("/api/chat", chatInit);
+        }
+      }
+    }
 
     const ct = (response.headers.get("content-type") || "").toLowerCase();
 
